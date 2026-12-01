@@ -75,6 +75,11 @@ class ShardStore:
         self.db = db
         self.index = index
         self.applied_seq = update_log.last_seq
+        # Seq of the last entry in the in-memory index. Set in the same synchronous
+        # step that changes the index, so it can be ahead of applied_seq while the
+        # position is being persisted. Search replies carry it so the coordinator
+        # can tell whether both search phases read the same index.
+        self.index_seq = self.applied_seq
         self.snapshot_seq = snapshot_seq
         self.snapshot_every = snapshot_every
         self.log_retention = log_retention  # 0 = never truncate
@@ -166,6 +171,7 @@ class ShardStore:
         try:
             await self.update_log.append_batch(entries)  # 1. log + fsync (once per batch)
             results = [self.index.apply(op) for op in ops]  # 2. apply (sync, atomic for search)
+            self.index_seq = last
             await self.db.set_applied_seq(last)  # 3. persist position
         except BaseException:
             self._failed = True
@@ -246,6 +252,7 @@ class ShardStore:
                 await self.db.write_snapshot(seq, docs, set_applied=True)
                 await self.update_log.reset(seq)
                 self.index = InvertedIndex.from_state(docs)
+                self.index_seq = seq
             except BaseException:
                 self._failed = True
                 log.exception("install of snapshot at seq=%d failed; store is now failed", seq)

@@ -25,3 +25,9 @@ def test_round_robin_rotates_and_keeps_others_as_fallback() -> None:
     orders = [sg.copy_order(SHARD) for _ in range(4)]
     assert [o[0] for o in orders] == ["p:1", "r1:1", "r2:1", "p:1"]
     assert all(sorted(o) == ["p:1", "r1:1", "r2:1"] for o in orders)
+
+
+def test_copies_that_failed_during_the_query_go_last() -> None:
+    sg = ScatterGather((SHARD,), SearchPreference.PRIMARY, 1.0)
+    assert sg.copy_order(SHARD, frozenset({"p:1"})) == ["r1:1", "r2:1", "p:1"]
+    assert sg.copy_order(SHARD, frozenset({"p:1", "r1:1"})) == ["r2:1", "p:1", "r1:1"]

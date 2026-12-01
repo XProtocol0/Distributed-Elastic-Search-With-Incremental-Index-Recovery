@@ -196,14 +196,17 @@ async def test_search_rpcs_return_exact_local_results(cluster) -> None:
     reference = SingleNodeReference()
     await write_all(client, reference, INITIAL + DURING_OUTAGE)
     query = "apple banana"
-    stats = stats_from_proto(await client.stub.GetStats(search_pb2.StatsRequest(query=query)))
+    stats_reply = await client.stub.GetStats(search_pb2.StatsRequest(query=query))
+    stats = stats_from_proto(stats_reply.stats)
     assert stats == primary.store.index.local_stats(query)
+    assert stats_reply.index_seq == primary.store.index_seq
     global_stats = CorpusStats(stats.doc_count + 5, stats.total_length + 40, {"apple": 9, "banana": 4})
     reply = await client.stub.SearchShard(
         search_pb2.ShardSearchRequest(query=query, global_stats=stats_to_proto(global_stats), k=5)
     )
     assert hits_from_proto(reply.hits) == primary.store.index.search(query, global_stats, 5)  # exact floats
     assert reply.applied_seq == primary.store.applied_seq
+    assert reply.index_seq == primary.store.index_seq
 
 
 def slow_appends(node, monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:

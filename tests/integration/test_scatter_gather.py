@@ -1,7 +1,8 @@
 """Coordinator routing and two-phase scatter-gather over a 3 x (1 + 2) in-process cluster.
 
 Invariants 6 and 7: merged top-k equals the single-node reference in order and
-exact score, whichever copies are read.
+exact score, whichever copies are read, also when a write or a copy failure
+lands between the two search phases.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import pytest
 from dsearch.client import SearchClient
 from dsearch.config import SearchPreference
 from dsearch.coordinator.router import shard_for
+from dsearch.coordinator.search import MAX_SEARCH_ATTEMPTS, ScatterGather
 from dsearch.index.operation import Operation, OpType
 from dsearch.local_cluster import LocalCluster
 from dsearch.proto import search_pb2
@@ -177,3 +179,75 @@ async def test_recovered_replica_serves_reference_results_through_coordinator(tm
     finally:
         await client.close()
         await cluster.stop()
+
+
+def between_phases(cluster: LocalCluster, monkeypatch: pytest.MonkeyPatch, action) -> list[int]:
+    """Run `action(call_number)` on the coordinator after phase 1 and before
+    phase 2 of every search attempt. Returns the per-attempt index_seqs seen in
+    phase 1 (one list entry per attempt, as the sum over shards)."""
+    assert cluster.coordinator is not None
+    scatter = cluster.coordinator.scatter_gather
+    original = ScatterGather._search_phase2
+    attempts: list[int] = []
+
+    async def wrapped(self, query, k, phase1, deadline):
+        attempts.append(sum(s.index_seq for s in phase1))
+        await action(len(attempts))
+        return await original(self, query, k, phase1, deadline)
+
+    monkeypatch.setattr(scatter, "_search_phase2", wrapped.__get__(scatter))
+    return attempts
+
+
+async def test_write_between_phases_reruns_search_on_one_index(cluster, monkeypatch) -> None:
+    """A matching doc inserted between GetStats and SearchShard must not be
+    scored with stats that don't count it: the search reruns and the hits and
+    scores match the reference *after* the write."""
+    cluster, client = cluster
+    reference = SingleNodeReference()
+    await load(client, reference, [Operation(OpType.INSERT, "a", 1, "apple pie")])
+    late = Operation(OpType.INSERT, "b", 1, "apple apple")
+
+    async def insert_once(call: int) -> None:
+        if call == 1:
+            await client.write(late)
+            reference.apply(late)
+
+    attempts = between_phases(cluster, monkeypatch, insert_once)
+    hits = await client.search("apple", 10)
+    assert len(attempts) == 2 and attempts[1] == attempts[0] + 1
+    assert hits == reference.search("apple", 10)
+    assert {h.doc_id for h in hits} == {"a", "b"}
+
+
+async def test_index_changing_on_every_attempt_answers_aborted(cluster, monkeypatch) -> None:
+    cluster, client = cluster
+    await client.write(Operation(OpType.INSERT, "a", 1, "apple"))
+
+    async def insert_every_time(call: int) -> None:
+        await client.write(Operation(OpType.INSERT, f"late{call}", 1, "apple"))
+
+    attempts = between_phases(cluster, monkeypatch, insert_every_time)
+    with pytest.raises(grpc.aio.AioRpcError) as err:
+        await client.search("apple", 10)
+    assert err.value.code() is grpc.StatusCode.ABORTED  # never a mixed result
+    assert len(attempts) == MAX_SEARCH_ATTEMPTS
+
+
+async def test_primary_failing_between_phases_is_served_by_a_replica(cluster, monkeypatch) -> None:
+    cluster, client = cluster
+    reference = SingleNodeReference()
+    await load(client, reference, corpus_ops())
+    await cluster.wait_replicated()
+
+    async def stop_primary_once(call: int) -> None:
+        if call == 1:
+            await cluster.stop_node(0, 0)
+
+    attempts = between_phases(cluster, monkeypatch, stop_primary_once)
+    reply = await client.search_reply("apple banana", 10)
+    assert len(attempts) == 2
+    assert reply.copies_read[0] == cluster.base.shards[0].replicas[0]
+    assert [(h.doc_id, h.score) for h in reply.hits] == [
+        (h.doc_id, h.score) for h in reference.search("apple banana", 10)
+    ]

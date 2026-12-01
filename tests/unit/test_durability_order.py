@@ -180,3 +180,34 @@ async def test_cancelled_write_still_completes_and_store_stays_healthy(
     await store.close()
     reopened = await ShardStore.open(tmp_path)
     assert reopened.applied_seq == 2
+
+
+async def test_index_seq_tracks_the_index_not_the_persisted_position(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """index_seq moves in the same step as the index, so a search during step 3
+    (persisting applied_seq) sees index_seq ahead of applied_seq; snapshot
+    install and reopen keep the two equal."""
+    store = await ShardStore.open(tmp_path)
+    await store.write(ins(1, "a", 1, "x"))
+    assert store.index_seq == store.applied_seq == 1
+
+    seen: list[tuple[int, int, bool]] = []
+    persist = store.db.set_applied_seq
+
+    async def observing_persist(seq: int) -> None:
+        seen.append((store.index_seq, store.applied_seq, store.index.get("b") is not None))
+        await persist(seq)
+
+    monkeypatch.setattr(store.db, "set_applied_seq", observing_persist)
+    await store.write(ins(2, "b", 1, "y"))
+    assert seen == [(2, 1, True)]
+    assert store.index_seq == store.applied_seq == 2
+
+    await store.install_snapshot(7, {"z": DocState(1, "z")})
+    assert store.index_seq == store.applied_seq == 7
+    await store.close()
+
+    reopened = await ShardStore.open(tmp_path)
+    assert reopened.index_seq == reopened.applied_seq == 7
+    await reopened.close()
