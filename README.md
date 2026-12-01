@@ -108,7 +108,7 @@ sequenceDiagram
     Co->>Co: merge by (-score, doc_id) → global top-k
 ```
 
-Once writes settle and the selected copies have caught up, global BM25 gives the same top-k document IDs and scores as the single-node reference. Ties are ordered by `doc_id`. The coordinator prefers primaries by default. With `round_robin`, successive queries rotate across copies. During statistics collection, an unreachable copy triggers a retry on the next copy. Losing the selected copy during scoring fails the whole request with `UNAVAILABLE`. A client can retry the query. Concurrent writes can change postings between the two phases.
+Once writes settle and the selected copies have caught up, global BM25 gives the same top-k document IDs and scores as the single-node reference. Ties are ordered by `doc_id`. The coordinator prefers primaries by default. With `round_robin`, successive queries rotate across copies. During statistics collection, an unreachable copy triggers a retry on the next copy. Both phases report the sequence number of the index they read. If a write lands on a shard between the phases, or the selected copy fails during scoring, the coordinator reruns both phases, trying failed copies last, so statistics and hits always come from the same index. It makes up to three attempts within the client's deadline. If the index changes on every attempt, the query fails with `ABORTED`. If no copy can answer, it fails with `UNAVAILABLE`. It never returns mixed or partial results.
 
 ## Running it
 

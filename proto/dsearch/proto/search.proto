@@ -50,7 +50,7 @@ service Shard {
   rpc Replicate(ReplicateRequest) returns (stream ReplicateMessage);
 
   // This copy's share of the ranking statistics for a query's terms.
-  rpc GetStats(StatsRequest) returns (CorpusStats);
+  rpc GetStats(StatsRequest) returns (StatsReply);
 
   // Local top-k for a query, scored with the given global statistics.
   rpc SearchShard(ShardSearchRequest) returns (ShardSearchReply);
@@ -106,6 +106,11 @@ message CorpusStats {
   map<string, uint64> doc_freq = 3;
 }
 
+message StatsReply {
+  CorpusStats stats = 1;
+  uint64 index_seq = 2;  // seq of the last entry in the index these stats were read from
+}
+
 message ShardSearchRequest {
   string query = 1;
   CorpusStats global_stats = 2;
@@ -120,6 +125,7 @@ message SearchHit {
 message ShardSearchReply {
   repeated SearchHit hits = 1;
   uint64 applied_seq = 2;
+  uint64 index_seq = 3;  // seq of the last entry in the index these hits were read from
 }
 
 message DumpStateRequest {}

@@ -68,16 +68,21 @@ class ShardServicer(search_pb2_grpc.ShardServicer):
 
     async def GetStats(
         self, request: search_pb2.StatsRequest, context: grpc.aio.ServicerContext
-    ) -> search_pb2.CorpusStats:
-        return stats_to_proto(self._store.index.local_stats(request.query))
+    ) -> search_pb2.StatsReply:
+        # No await between reading the index and its seq: the pair is consistent.
+        store = self._store
+        return search_pb2.StatsReply(
+            stats=stats_to_proto(store.index.local_stats(request.query)), index_seq=store.index_seq
+        )
 
     async def SearchShard(
         self, request: search_pb2.ShardSearchRequest, context: grpc.aio.ServicerContext
     ) -> search_pb2.ShardSearchReply:
         stats = stats_from_proto(request.global_stats)
-        hits = self._store.index.search(request.query, stats, request.k)
+        store = self._store
+        hits = store.index.search(request.query, stats, request.k)
         return search_pb2.ShardSearchReply(
-            hits=hits_to_proto(hits), applied_seq=self._store.applied_seq
+            hits=hits_to_proto(hits), applied_seq=store.applied_seq, index_seq=store.index_seq
         )
 
     async def DumpState(

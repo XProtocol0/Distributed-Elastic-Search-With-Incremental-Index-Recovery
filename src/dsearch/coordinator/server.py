@@ -8,7 +8,7 @@ import grpc
 
 from dsearch.config import Config, ConfigError, Role
 from dsearch.coordinator.router import shard_for
-from dsearch.coordinator.search import ScatterGather, ShardUnavailableError
+from dsearch.coordinator.search import IndexChangedError, ScatterGather, ShardUnavailableError
 from dsearch.node_server import channel_options, create_server
 from dsearch.proto import search_pb2, search_pb2_grpc
 from dsearch.wire import hits_to_proto
@@ -41,9 +41,11 @@ class CoordinatorServicer(search_pb2_grpc.CoordinatorServicer):
         self, request: search_pb2.SearchRequest, context: grpc.aio.ServicerContext
     ) -> search_pb2.SearchReply:
         try:
-            result = await self._scatter_gather.search(request.query, request.k)
+            result = await self._scatter_gather.search(request.query, request.k, context.time_remaining())
         except ShardUnavailableError as exc:
             await context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
+        except IndexChangedError as exc:
+            await context.abort(grpc.StatusCode.ABORTED, f"{exc}; retry")
         return search_pb2.SearchReply(hits=hits_to_proto(result.hits), copies_read=result.copies_read)
 
 

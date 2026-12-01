@@ -21,7 +21,7 @@ import grpc
 
 from dsearch.config import SearchPreference, ShardTopology
 from dsearch.coordinator.router import shard_for
-from dsearch.coordinator.search import ScatterGather, ShardUnavailableError
+from dsearch.coordinator.search import IndexChangedError, ScatterGather, ShardUnavailableError
 from dsearch.index.inverted_index import DocState, SearchHit
 from dsearch.index.tokenizer import tokenize
 from dsearch.proto import search_pb2
@@ -144,6 +144,9 @@ async def check_convergence(
                     except ShardUnavailableError as exc:
                         report.differences.append(Difference(DiffKind.UNREACHABLE, name, str(exc)))
                         break
+                    except IndexChangedError as exc:  # writes are meant to be stopped during a check
+                        report.differences.append(Difference(DiffKind.SEARCH, name, f"query {query!r}: {exc}"))
+                        continue
                     diff = _compare_hits(result.hits, expected_hits[query])
                     if diff:
                         report.differences.append(Difference(DiffKind.SEARCH, name, f"query {query!r}: {diff}"))
