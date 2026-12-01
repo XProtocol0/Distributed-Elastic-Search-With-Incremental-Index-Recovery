@@ -33,6 +33,10 @@ ROOT = Path(__file__).resolve().parent.parent
 RAW = ROOT / "eval" / "results" / "raw"
 CONTAINER_PORT = 50051
 FORCE_FULL_REBUILD = {"DSEARCH_FORCE_FULL_REBUILD": "1"}
+# Containers run as the host user, so files they write into bind-mounted data
+# dirs stay owned by that user. Otherwise, on Linux, they are root-owned and the
+# host can't delete them between runs.
+HOST_USER = f"{os.getuid()}:{os.getgid()}"
 
 
 class Cluster(Protocol):
@@ -102,6 +106,7 @@ class DockerCluster:
                 f"  {name}:",
                 "    image: dsearch:latest",
                 "    pull_policy: never",
+                f'    user: "{HOST_USER}"',
                 '    restart: "no"',
                 f"    hostname: {name}",
                 f'    command: ["python", "-m", "{module}"]',
@@ -145,7 +150,7 @@ class DockerCluster:
         rel_src, rel_dest = src.resolve().relative_to(root), dest.resolve().relative_to(root)
         script = f'mkdir -p "/w/{rel_dest}" && find "/w/{rel_dest}" -mindepth 1 -delete && cp -a "/w/{rel_src}/." "/w/{rel_dest}/"'
         subprocess.run(
-            ["docker", "run", "--rm", "-v", f"{root}:/w", "dsearch:latest", "sh", "-c", script],
+            ["docker", "run", "--rm", "--user", HOST_USER, "-v", f"{root}:/w", "dsearch:latest", "sh", "-c", script],
             check=True, capture_output=True,
         )
 
@@ -179,6 +184,22 @@ def build_image() -> None:
         _image_built = True
 
 
+def remove_tree(path: Path, backend: str) -> None:
+    """Delete a previous cluster's dir. With Docker, files left by runs from
+    before containers ran as the host user can be root-owned; delete those from
+    inside a (root) container, which works on Linux and on colima alike."""
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        if backend != "docker":
+            raise
+        build_image()
+        subprocess.run(
+            ["docker", "run", "--rm", "-v", f"{path.parent}:/w", "dsearch:latest", "rm", "-rf", f"/w/{path.name}"],
+            check=True, capture_output=True,
+        )
+
+
 def make_cluster(
     backend: str, base: Path, num_shards: int, replicas_per_shard: int,
     settings: Mapping[str, int | float | str] | None = None,
@@ -188,7 +209,7 @@ def make_cluster(
     root = base.resolve()  # compose bind mounts need absolute paths
     root.mkdir(parents=True, exist_ok=True)
     for old in root.glob("cluster-*"):
-        shutil.rmtree(old)
+        remove_tree(old, backend)
     base = Path(tempfile.mkdtemp(prefix="cluster-", dir=root))
     if backend == "process":
         return ProcessCluster(base, num_shards, replicas_per_shard, settings)
