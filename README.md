@@ -3,12 +3,13 @@
 A small distributed search engine modelled on Elasticsearch. Documents are hash-partitioned across shards. Each shard
 keeps its own inverted index and has a primary and replicas. A coordinator answers queries by scatter-gather and ranks
 with BM25 using cluster-wide statistics. When a replica comes back after a crash or a network partition, it replays
-only the updates it missed from the primary's update log instead of rebuilding its whole index.
+the missing entries if the primary still retains them. Otherwise it installs a snapshot and resumes replication.
 
-IITH Distributed Systems course project, by Aviral Tyagi and Harsh Jaiswal. The evaluation report is in
-[eval/REPORT.md](eval/REPORT.md).
+IITH Distributed Systems course project by Aviral Tyagi and Harsh Jaiswal. Start with [Running it](#running-it) for a working cluster. The [project report](VIVA_REPORT.md) explains the design and verification results. The [evaluation report](eval/REPORT.md) gives the benchmark methodology and measurements.
 
 ## Results at a glance
+
+These figures come from the original single-host evaluation. Recovery speedups below measure the network catch-up phase.
 
 - **Convergence:** a replica is partitioned and another crashed while replaces and deletes continue. After they
   recover, every copy matches a single-node reference with **zero differences** in documents, versions, tombstones
@@ -18,7 +19,7 @@ IITH Distributed Systems course project, by Aviral Tyagi and Harsh Jaiswal. The 
 - **Correct merged search:** for every shard count from 1 to 4, the merged top-10 equals the single-node reference in
   order and score. Median latency falls from 19.5 ms (1 shard) to 7.3 ms (4 shards).
 - **Bounded log:** without truncation the update log grows by 175–257 bytes per update; with truncation after
-  snapshots it stays between 1.1 and 2.0 MB.
+  snapshots it stayed around 1–2 MB in the measured workload.
 
 ## Architecture
 
@@ -34,7 +35,7 @@ flowchart LR
     subgraph s2 [Shard 2]
         p2[(Primary)] -.-> r21[(Replica 1)] & r22[(Replica 2)]
     end
-    coord -- "Write: crc32(doc_id) % N" --> p0
+    coord -- "Write to one primary by document hash" --> p0 & p1 & p2
     coord -- "GetStats, SearchShard" --> p0 & p1 & p2
 ```
 
@@ -72,7 +73,7 @@ sequenceDiagram
 ```
 
 - **Versions and tombstones.** Every write carries a per-document version. It is applied only if newer than the stored
-  version, including a tombstone's, so stale, duplicated and reordered requests are no-ops. A delete keeps a
+  version, including a tombstone's. A duplicate or an older request arriving out of order is a logged no-op. A delete keeps a
   tombstone `(doc_id, version)` that is logged, replicated and replayed like any other update. A late, older insert
   therefore can't bring a deleted document back. A replace removes the old postings and adds the new ones with no
   search in between.
@@ -84,7 +85,7 @@ sequenceDiagram
 
 ### Recovery
 
-- **Restart:** a copy loads its snapshot and replays its own log after it. It then asks the primary only for entries
+- **Restart:** each shard copy loads its snapshot and replays its own log after it. A restarting replica then asks its primary for entries
   after its applied seq, which is exactly what it missed while down.
 - **Partition:** HTTP/2 keepalive pings break a silent connection within seconds. The replica keeps retrying and
   catches up incrementally once the network heals.
@@ -107,51 +108,55 @@ sequenceDiagram
     Co->>Co: merge by (-score, doc_id) → global top-k
 ```
 
-Scoring every shard with the same global document count, document frequencies and average length makes scores
-comparable, so the merged top-k equals the single-node result exactly. Equal scores are ordered by `doc_id`. Searches
-read primaries by default (`round_robin` spreads them over replicas). If a copy is unreachable another copy of that
-shard is used; if a shard has no reachable copy, the query fails rather than returning partial results.
+Once writes settle and the selected copies have caught up, global BM25 gives the same top-k document IDs and scores as the single-node reference. Ties are ordered by `doc_id`. The coordinator prefers primaries by default. With `round_robin`, successive queries rotate across copies. During statistics collection, an unreachable copy triggers a retry on the next copy. Losing the selected copy during scoring fails the whole request with `UNAVAILABLE`. A client can retry the query. Concurrent writes can change postings between the two phases.
 
 ## Running it
 
-Requirements: Python 3.11+ (the Makefile uses 3.12), and Docker with Compose for the cluster. Developed on macOS with
-colima (4 CPUs, 6 GB).
+Run these commands from the repository root in a POSIX shell. The Makefile expects Make and Python 3.12 with `venv` support. The Docker path also needs a running Docker Engine with Compose v2. Dependency installation and the first corpus download require network access.
 
 ```sh
-make venv        # .venv with the dev, eval and data extras (editable install)
-make proto       # generate gRPC stubs into src/dsearch/proto/ (also done by make test)
-make corpus      # data/corpus.jsonl: 100k Simple English Wikipedia lead paragraphs (about 150 MB download)
+make venv
+. .venv/bin/activate
+make proto
+make corpus
 ```
 
-### Docker Compose cluster
+`make proto` generates the gRPC bindings. `make corpus` extracts 100,000 abstracts into `data/corpus.jsonl` and reuses the downloaded parquet on subsequent runs. For Python 3.11, use `python3.11 -m venv .venv`, activate it as above and run `python -m pip install -e ".[dev,eval,data]"` before the two remaining Make targets.
 
-One coordinator (on host port 50050) and 3 shards × (1 primary + 2 replicas), each node with its own volume. The
-topology is [config/docker.toml](config/docker.toml).
+### Start, load, search and verify
+
+The example assumes a fresh demo cluster and an unused operations file. It starts one coordinator and three shards with two replicas each. Only the coordinator publishes a host port. Shard service names resolve inside the Compose network. [Compose topology](config/docker.toml)
 
 ```sh
-make cluster-up                # docker compose up -d --build
-
-docker compose run --rm tools python scripts/load_data.py --limit 20000
-docker compose run --rm tools python scripts/run_workload.py --count 10000 --rate 300 &
-python scripts/inject_fault.py disconnect shard0-replica1   # partition a replica
-python scripts/inject_fault.py kill shard1-replica2         # crash another
-sleep 15                                                    # churn continues without them
-python scripts/inject_fault.py connect shard0-replica1
-python scripts/inject_fault.py start shard1-replica2
-wait
-
+make cluster-up
+docker compose ps
 docker compose run --rm tools python scripts/cluster_status.py --wait-replicas 60
-docker compose run --rm tools python scripts/check_convergence.py --ops data/run/ops.jsonl
-python scripts/run_queries.py "solar system" --k 5           # coordinator on localhost:50050
-make cluster-down              # stop and delete all node data
+docker compose run --rm tools python scripts/load_data.py --limit 5000 --ops data/run/demo-ops.jsonl
+python scripts/run_queries.py --coordinator 127.0.0.1:50050 "solar system" --k 5
+docker compose run --rm tools python scripts/run_workload.py --count 1000 --rate 300 --ops data/run/demo-ops.jsonl
+docker compose run --rm tools python scripts/cluster_status.py --wait-replicas 60
+docker compose run --rm tools python scripts/check_convergence.py --ops data/run/demo-ops.jsonl
 ```
 
-`python scripts/fault_scenario.py --fresh` runs that whole scenario and ends with the convergence check.
+Compose should list ten running services. Status should list nine shard copies, with six live replicas whose applied sequences match their respective primaries after writes stop. Search prints ranked IDs and scores. The final check should exit 0 and report `0 differences`. The host and tools container share `data/`. Keep the operations file with its cluster data so the reference can reconstruct the run.
+
+Use `docker compose down` to stop the services and keep their node volumes. Resume with `make cluster-up` and continue with the same operations file. **For an intentional reset**, `make cluster-down` deletes the node volumes. The host corpus and operations files survive the reset. Choose a new operations filename for the next fresh load.
+
+### Demonstrate a replica partition and crash
+
+From the activated host environment, run this independent scenario on port 50061. Reserve the project name `dsearch-demo-fault` for this demonstration. Each use of `--fresh` deletes that project's old volumes and starts a new operations file.
+
+```sh
+DSEARCH_COORDINATOR_PORT=50061 python scripts/fault_scenario.py --project dsearch-demo-fault --fresh --docs 5000 --churn 8000 --rate 300
+docker compose -p dsearch-demo-fault down
+```
+
+The script partitions `shard0-replica1` and kills `shard1-replica2` during writes, reconnects and restarts them, waits for replication, then checks recovery counters and compares every copy with the reference. Look for `scenario PASSED`.
 
 | Script | What it does |
 |---|---|
 | `prepare_corpus.py` | Downloads Simple English Wikipedia and writes the abstracts corpus. |
-| `load_data.py` | Inserts the corpus through the coordinator and starts the ops file (every operation sent, for the reference). |
+| `load_data.py` | Inserts the corpus through the coordinator and starts the ops file (each acknowledged operation, for the reference). |
 | `run_workload.py` | Seeded churn: replaces, deletes, re-inserts, plus stale and duplicate re-sends. Appends to the ops file. |
 | `inject_fault.py` | `kill`, `start`, `disconnect`, `connect`, `freeze`, `unfreeze` a Compose service. |
 | `cluster_status.py` | Every copy's applied and logged seq, log size, recovery sessions and full rebuilds. |
@@ -159,10 +164,11 @@ make cluster-down              # stop and delete all node data
 | `run_queries.py` | Runs queries through the coordinator and prints hits and latency. |
 | `fault_scenario.py` | The full partition-and-crash scenario above, ending with the convergence check. |
 
-Scripts take `--coordinator host:port` or `--config cluster.toml`. Run them inside the Compose network with
-`docker compose run --rm tools ...`; the coordinator is also published on `localhost:50050`.
+Use `--coordinator` with the load, workload and query clients. The status and convergence scripts read the shard topology from `--config` or `DSEARCH_CONFIG`. Run those two inside the Compose network when using the Docker topology. Run fault-injection scripts on the host.
 
 ### Without Docker
+
+For a complete process-based demo, run `python -m pytest -v tests/integration/test_process_cluster.py` after setup. The test generates its own corpus, starts the coordinator and shard processes on loopback, loads and queries data, crashes and restarts a replica, checks convergence and shuts down the processes.
 
 - `python -m dsearch.coordinator` and `python -m dsearch.shard` run one node each, configured as below.
 - [dsearch.process_cluster.ProcessCluster](src/dsearch/process_cluster.py) starts a whole cluster as local OS
@@ -189,12 +195,16 @@ Each node reads an optional TOML file at `$DSEARCH_CONFIG`, holding the shared t
 | `DSEARCH_LOG_LEVEL` | `INFO` | Python log level |
 | `DSEARCH_FORCE_FULL_REBUILD` | `0` | Replica does a full rebuild on first connect. Evaluation baseline only |
 
+In Compose, host variables only reach a container when the Compose file passes them through. For example, set `DSEARCH_SEARCH_PREFERENCE=round_robin` when starting the coordinator to rotate reads. For shared settings such as `snapshot_every` and `log_retention`, edit `config/docker.toml` and run `make cluster-up` to rebuild the image and recreate the services.
+
 ## Tests
 
 ```sh
-make test          # 157 tests, no Docker needed (about 20 s)
-make test-docker   # the partition-and-crash scenario on the Docker Compose cluster
+make test          # unit, integration and property tests
+make test-docker   # requires Docker, data/corpus.jsonl and a free host port 50060
 ```
+
+The Docker test uses the disposable Compose project `dsearch-test` and removes its node volumes and test operations file. A skipped Docker test means the container scenario was not exercised.
 
 | What is checked | Where |
 |---|---|
@@ -223,15 +233,17 @@ measured on real processes and on Docker. Full results, method and limitations: 
 | ![Recovery vs index size](eval/plots/recovery_vs_index_size.png) | ![Recovery vs missed updates](eval/plots/recovery_vs_missed.png) |
 | ![Update-log growth](eval/plots/log_growth.png) | ![Query latency](eval/plots/query_latency.png) |
 
-To reproduce (about 25 minutes):
+For commands, Linux work-directory guidance and the distinction between catch-up and total restart time, see [Reproducing the evaluation](eval/REPORT.md#reproducing).
 
-```sh
-make corpus && docker compose build
-python eval/recovery_time.py --backend process && python eval/recovery_time.py --backend docker
-python eval/query_latency.py --backend process && python eval/query_latency.py --backend docker
-python eval/log_growth.py
-python eval/plot.py            # eval/plots/*.png and eval/results/summary.md
-```
+### Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| Python cannot import `dsearch` or generated protobuf modules | Activate the project environment, install the editable package and run `make proto` from the repository root. |
+| Coordinator port already in use | Set `DSEARCH_COORDINATOR_PORT` to a free port before bringing up Compose. Pass the same port to host clients with `--coordinator 127.0.0.1:PORT`. |
+| Load reports that its operations file exists | Continue the existing run with `run_workload.py`. A fresh load requires fresh shard data and an unused operations file. |
+| A replica stays behind | Stop churn, run the status command with `--wait-replicas`, and inspect `docker compose logs shard0-replica1 shard0-primary` for the affected pair. A missing log range triggers a full rebuild. |
+| Convergence reports differences | Verify the ops filename belongs to this cluster, wait for all replicas to catch up, then repeat the check while writes are idle. |
 
 ## Scope and limitations
 
